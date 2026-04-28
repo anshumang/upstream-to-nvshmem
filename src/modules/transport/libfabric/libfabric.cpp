@@ -1081,6 +1081,12 @@ static int nvshmemt_libfabric_gdr_process_amos(nvshmem_transport_t transport, in
                         libfabric_state->signal_work_queue_lock.clear(std::memory_order_release);
                         return NVSHMEMX_ERROR_INTERNAL;
                     }
+                    /* Wake signal delivery thread if asleep — the batched wake
+                       at the end of progress() is unreachable while we spin
+                       here on a full work queue. */
+                    if (libfabric_state->signal_delivery_futex.exchange(1, std::memory_order_release) == 0) {
+                        syscall(SYS_futex, &libfabric_state->signal_delivery_futex, FUTEX_WAKE, 1, NULL, NULL, 0);
+                    }
                 }
                 libfabric_state->signal_work_queue_lock.clear(std::memory_order_release);
             }
@@ -1208,6 +1214,10 @@ static int nvshmemt_libfabric_put_signal_completion(nvshmem_transport_t transpor
                                                 status);
                             libfabric_state->signal_work_queue_lock.clear(std::memory_order_release);
                             goto out;
+                        }
+                        /* Wake signal delivery thread if asleep on a full queue. */
+                        if (libfabric_state->signal_delivery_futex.exchange(1, std::memory_order_release) == 0) {
+                            syscall(SYS_futex, &libfabric_state->signal_delivery_futex, FUTEX_WAKE, 1, NULL, NULL, 0);
                         }
                     }
                     libfabric_state->signal_work_queue_lock.clear(std::memory_order_release);
