@@ -116,6 +116,15 @@ NVSHMEMI_ENV_DEF(LIBFABRIC_PROXY_REQUEST_BATCH_MAX, int, 32, NVSHMEMI_ENV_CAT_TR
 NVSHMEMI_ENV_DEF(LIBFABRIC_DISABLE_BATCH_RMA, bool, false, NVSHMEMI_ENV_CAT_TRANSPORT,
                  "Disable support for batched RMA with FI_MORE.")
 
+NVSHMEMI_ENV_DEF(LIBFABRIC_ACK_HIGH_WATERMARK, int, 0, NVSHMEMI_ENV_CAT_TRANSPORT,
+                 "Maximum number of signal/AMO operations a PE keeps outstanding (awaiting an "
+                 "ack) towards one peer in the libfabric transport. 0 derives it from the NIC "
+                 "transmit queue depth divided by the number of PEs, which bounds the ack "
+                 "traffic a receiver must send even if every PE targets it, but leaves a very "
+                 "small window at large PE counts. A larger value lets sparse communication "
+                 "patterns tolerate slow acks; if many PEs target one receiver at once, its "
+                 "transmit queue can fill. Capped at the transmit queue depth minus 256.")
+
 NVSHMEMI_ENV_DEF(LIBFABRIC_SIGNAL_WAIT_SPIN_COUNT, int, 1024, NVSHMEMI_ENV_CAT_TRANSPORT,
                  "Number of polling iterations for pending signal-delivery work in the "
                  "libfabric transport before sleeping. Increasing this can reduce latency for "

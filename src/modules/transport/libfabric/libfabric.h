@@ -805,6 +805,8 @@ struct nvshmemt_libfabric_state_t {
 
     /* Signal delivery thread. */
     int signal_wait_spin_count = 0;
+    /* Per-peer ack high-water mark override; 0 means derive from tx depth and npes. */
+    int ack_high_watermark_override = 0;
     pthread_t signal_delivery_thread{};
     std::atomic<int> signal_delivery_stop{0};
     std::atomic<int> signal_delivery_status{0};
