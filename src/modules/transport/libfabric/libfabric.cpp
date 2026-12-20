@@ -35,6 +35,7 @@
 #include "non_abi/c/nvshmemi_error_macros.h"
 #include "non_abi/c/nvshmem_build_options.h"  // IWYU pragma: keep
 #include "non_abi/c/nvshmemi_build_metadata.h"
+#include <time.h>
 #include "rdma/fabric.h"
 #include "rdma/fi_atomic.h"
 #include "rdma/fi_cm.h"
@@ -407,6 +408,12 @@ int check_signal_delivery_status(nvshmemt_libfabric_state_t *state) {
     return 0;
 }
 
+static inline uint64_t nvshmemt_libfabric_monotonic_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 int try_again(nvshmem_transport_t transport, int *status, uint64_t *num_retries,
               nvshmemt_libfabric_try_again_call_site_t call_site, int qp_index,
               progress_type prog_type) {
@@ -415,13 +422,33 @@ int try_again(nvshmem_transport_t transport, int *status, uint64_t *num_retries,
     }
 
     if (likely(*status == -FI_EAGAIN)) {
-        if (unlikely(*num_retries >= NVSHMEMT_LIBFABRIC_MAX_RETRIES)) {
-            fprintf(stderr, "call site: %d, Max amount of libfabric retries reached, %d: %s\n",
-                    call_site, *status, fi_strerror(*status * -1));
-            *status = NVSHMEMX_ERROR_INTERNAL;
-            return 0;
+        nvshmemt_libfabric_state_t *state = get_libfabric_state(transport);
+        if (state->retry_timeout_ns == 0) {
+            /* Default: bound the number of retries. */
+            if (unlikely(*num_retries >= NVSHMEMT_LIBFABRIC_MAX_RETRIES)) {
+                fprintf(stderr, "call site: %d, Max amount of libfabric retries reached, %d: %s\n",
+                        call_site, *status, fi_strerror(*status * -1));
+                *status = NVSHMEMX_ERROR_INTERNAL;
+                return 0;
+            }
+            (*num_retries)++;
+        } else {
+            /* Time budget: *num_retries holds the monotonic start time of the
+             * current retry sequence (0 means not started). Callers reset it to
+             * 0 between operations, as they do for the retry count. */
+            uint64_t now = nvshmemt_libfabric_monotonic_ns();
+            if (*num_retries == 0) {
+                *num_retries = now;
+            } else if (unlikely(now - *num_retries >= state->retry_timeout_ns)) {
+                fprintf(stderr,
+                        "call site: %d, libfabric retry time budget of %llu ms exhausted, %d: "
+                        "%s\n",
+                        call_site, (unsigned long long)(state->retry_timeout_ns / 1000000ULL),
+                        *status, fi_strerror(*status * -1));
+                *status = NVSHMEMX_ERROR_INTERNAL;
+                return 0;
+            }
         }
-        (*num_retries)++;
         /*
          * CompletionsOnly is used by retries originating from paths inside the
          * post-drain progress block to avoid re-entering top-level progress.
@@ -3823,6 +3850,10 @@ int nvshmemt_init(nvshmem_transport_t *t, struct nvshmemi_cuda_fn_table *table, 
                              NVSHMEMX_ERROR_INVALID_VALUE, out,
                              "NVSHMEM_LIBFABRIC_SIGNAL_WAIT_SPIN_COUNT must be non-negative.\n");
     libfabric_state->signal_wait_spin_count = options.LIBFABRIC_SIGNAL_WAIT_SPIN_COUNT;
+    NVSHMEMI_CHECK_ERROR_JMP(options.LIBFABRIC_RETRY_TIMEOUT_MS < 0, status,
+                             NVSHMEMX_ERROR_INVALID_VALUE, out,
+                             "NVSHMEM_LIBFABRIC_RETRY_TIMEOUT_MS must be non-negative.\n");
+    libfabric_state->retry_timeout_ns = (uint64_t)options.LIBFABRIC_RETRY_TIMEOUT_MS * 1000000ULL;
 
     if (strcmp(options.LIBFABRIC_PROVIDER, "verbs") == 0) {
         libfabric_state->provider = NVSHMEMT_LIBFABRIC_PROVIDER_VERBS;
