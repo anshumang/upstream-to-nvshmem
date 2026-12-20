@@ -165,6 +165,13 @@ NVSHMEMI_ENV_DEF(LIBFABRIC_PROXY_REQUEST_BATCH_MAX, int, 32, NVSHMEMI_ENV_CAT_TR
                  "in a single iteration of the progress loop.")
 NVSHMEMI_ENV_DEF(LIBFABRIC_DISABLE_BATCH_RMA, bool, false, NVSHMEMI_ENV_CAT_TRANSPORT,
                  "Disable support for batched RMA with FI_MORE.")
+
+NVSHMEMI_ENV_DEF(LIBFABRIC_RETRY_TIMEOUT_MS, int, 0, NVSHMEMI_ENV_CAT_TRANSPORT,
+                 "Time budget in milliseconds for retrying a libfabric operation that returns "
+                 "-FI_EAGAIN (for example while waiting for a peer to return acks) before the "
+                 "transport reports an error. 0 keeps the default bound of a fixed number of "
+                 "retries, whose duration depends on how fast the progress loop runs.")
+
 NVSHMEMI_ENV_DEF(LIBFABRIC_SIGNAL_WAIT_SPIN_COUNT, int, 1024, NVSHMEMI_ENV_CAT_TRANSPORT,
                  "Number of polling iterations for pending signal-delivery work in the "
                  "libfabric transport before sleeping. Increasing this can reduce latency for "

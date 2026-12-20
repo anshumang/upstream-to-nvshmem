@@ -850,6 +850,8 @@ struct nvshmemt_libfabric_state_t {
 
     /* Signal delivery thread. */
     int signal_wait_spin_count = 0;
+    /* Retry time budget in ns for -FI_EAGAIN; 0 means use the retry count. */
+    uint64_t retry_timeout_ns = 0;
     pthread_t signal_delivery_thread{};
     std::atomic<int> signal_delivery_stop{0};
     std::atomic<int> signal_delivery_status{0};
