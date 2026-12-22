@@ -3202,14 +3202,34 @@ static int nvshmemt_libfabric_connect_endpoints(nvshmem_transport_t t, int *sele
          * than silently allow the deadlock precondition. Long-term fix is to
          * make try_again not issue fi_sends during CQ processing. */
         uint32_t base_hwm = (min_tx_size > 256) ? min_tx_size - 256 : min_tx_size / 2;
-        if ((uint32_t)npes > base_hwm) {
-            NVSHMEMI_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
-                               "tx_size=%u too small for npes=%d (base_hwm=%u < npes): aggregate "
-                               "ack pressure cannot be bounded below tx ring depth. Use a NIC with "
-                               "deeper tx ring, or enable the long-term try_again fix.\n",
-                               min_tx_size, npes, base_hwm);
+        /* NVSHMEM_LIBFABRIC_ACK_HWM_PEERS replaces npes as the divisor when the
+         * user knows fewer peers target one PE concurrently (sparse patterns).
+         * The aggregate bound then holds for that many concurrent senders. */
+        uint32_t hwm_peers = (uint32_t)npes;
+        if (state->ack_hwm_peers > 0) {
+            if ((uint32_t)state->ack_hwm_peers > hwm_peers) {
+                NVSHMEMI_WARN_PRINT("NVSHMEM_LIBFABRIC_ACK_HWM_PEERS=%d exceeds npes=%u; using %u\n",
+                                    state->ack_hwm_peers, hwm_peers, hwm_peers);
+            } else {
+                hwm_peers = (uint32_t)state->ack_hwm_peers;
+            }
         }
-        uint32_t hwm = std::max(1u, base_hwm / (uint32_t)npes);
+        if (hwm_peers > base_hwm) {
+            NVSHMEMI_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+                               "tx_size=%u too small for %u concurrent senders (npes=%d, "
+                               "base_hwm=%u): aggregate ack pressure cannot be bounded below tx "
+                               "ring depth. Use a NIC with deeper tx ring, set "
+                               "NVSHMEM_LIBFABRIC_ACK_HWM_PEERS, or enable the long-term "
+                               "try_again fix.\n",
+                               min_tx_size, hwm_peers, npes, base_hwm);
+        }
+        uint32_t hwm = std::max(1u, base_hwm / hwm_peers);
+        if (hwm_peers != (uint32_t)npes) {
+            INFO(state->log_level,
+                 "libfabric ack high-water mark %u for %u concurrent senders "
+                 "(NVSHMEM_LIBFABRIC_ACK_HWM_PEERS; npes=%d, tx_size=%u)",
+                 hwm, hwm_peers, npes, min_tx_size);
+        }
 
         /* Link put_ack_freq to hwm so the invariant put_ack_freq <= hwm holds by
          * construction. At high npes (e.g. 64) hwm can drop below the static cap
@@ -3823,6 +3843,10 @@ int nvshmemt_init(nvshmem_transport_t *t, struct nvshmemi_cuda_fn_table *table, 
                              NVSHMEMX_ERROR_INVALID_VALUE, out,
                              "NVSHMEM_LIBFABRIC_SIGNAL_WAIT_SPIN_COUNT must be non-negative.\n");
     libfabric_state->signal_wait_spin_count = options.LIBFABRIC_SIGNAL_WAIT_SPIN_COUNT;
+    NVSHMEMI_CHECK_ERROR_JMP(options.LIBFABRIC_ACK_HWM_PEERS < 0, status,
+                             NVSHMEMX_ERROR_INVALID_VALUE, out,
+                             "NVSHMEM_LIBFABRIC_ACK_HWM_PEERS must be non-negative.\n");
+    libfabric_state->ack_hwm_peers = options.LIBFABRIC_ACK_HWM_PEERS;
 
     if (strcmp(options.LIBFABRIC_PROVIDER, "verbs") == 0) {
         libfabric_state->provider = NVSHMEMT_LIBFABRIC_PROVIDER_VERBS;

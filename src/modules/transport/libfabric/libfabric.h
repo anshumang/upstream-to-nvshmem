@@ -884,6 +884,10 @@ struct nvshmemt_libfabric_state_t {
         batch_rma_regions;
     size_t region_host_batch_max_ops = 0;
     bool disable_implicit_batch_rma = false;
+
+    /* Peers assumed to target one PE concurrently when sizing the ack window;
+     * 0 means npes. Appended so existing member offsets do not change. */
+    int ack_hwm_peers = 0;
 };
 
 typedef struct {
