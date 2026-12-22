@@ -820,6 +820,10 @@ struct nvshmemt_libfabric_state_t {
      * Push-side serialization is provided by signal_work_queue_lock. */
     std::atomic_flag signal_work_queue_lock = ATOMIC_FLAG_INIT;
     SPSCRing<signal_delivery_done_entry> signal_done_queue;
+    /* A fetch-AMO whose receive buffer was already reposted but whose response
+     * send hit -FI_EAGAIN; gdr_complete_amos resumes it before popping more. */
+    signal_delivery_done_entry stalled_amo_done{};
+    bool has_stalled_amo_done = false;
     SPSCRing<signal_delivery_work_entry> signal_work_queue;
 
     /* Misc state management */

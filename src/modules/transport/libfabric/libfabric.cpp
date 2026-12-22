@@ -545,43 +545,48 @@ static inline int get_next_seq_num_with_retry(nvshmem_transport_t transport,
     return status;
 }
 
-int gdrcopy_amo_ack(nvshmem_transport_t transport, nvshmemt_libfabric_endpoint_t &ep,
-                    fi_addr_t dest_addr, uint16_t ack_seq_num, uint8_t ack_count,
-                    uint8_t ack_num_ops) {
+/*
+ * Send a coalesced ack with a single attempt. All callers run inside the
+ * progress engine (ack aggregator flushes, deferred work), so it never spins in
+ * try_again: when no send buffer or TX queue slot is free it returns
+ * -FI_EAGAIN and the caller queues the ack for a later progress pass. Spinning
+ * here would only drain completions, which leaves signal/AMO receive buffers
+ * unposted while the peer's sends to us wait for them.
+ *
+ * Caller must hold host_ep_progress_lock for host EPs.
+ */
+static int try_gdrcopy_amo_ack(nvshmem_transport_t transport, nvshmemt_libfabric_endpoint_t &ep,
+                               fi_addr_t dest_addr, uint16_t ack_seq_num, uint8_t ack_count,
+                               uint8_t ack_num_ops) {
     nvshmemt_libfabric_state_t *libfabric_state = get_libfabric_state(transport);
     nvshmemt_libfabric_gdr_op_ctx_t *send_elem;
     nvshmemt_libfabric_gdr_amo_ack_op_t *ack_op;
-    uint64_t num_retries = 0;
     int status;
 
-    /* Caller must hold host_ep_progress_lock for host EPs (via host_ep_submit_guard). */
-
-    do {
-        status = libfabric_state->op_queue[ep.domain_index]->getNextSends(&send_elem, 1);
-    } while (try_again(transport, &status, &num_retries,
-                       NVSHMEMT_LIBFABRIC_TRY_AGAIN_CALL_SITE_GDRCOPY_AMO_ACK, ep.qp_index,
-                       progress_type::CompletionsOnly));
-    if (status) goto out;
+    status = libfabric_state->op_queue[ep.domain_index]->getNextSends(&send_elem, 1);
+    if (status == -EAGAIN) return -FI_EAGAIN;
+    if (status) return NVSHMEMX_ERROR_INTERNAL;
 
     ack_op = reinterpret_cast<nvshmemt_libfabric_gdr_amo_ack_op_t *>(send_elem);
     ack_op->type = NVSHMEMT_LIBFABRIC_AMO_ACK_SEND;
     ack_op->ack.ack_seq_num = ack_seq_num;
     ack_op->ack.ack_count = ack_count;
     ack_op->ack.ack_num_ops = ack_num_ops;
-    do {
-        status = fi_send(ep.endpoint, (void *)ack_op, sizeof(nvshmemt_libfabric_gdr_amo_ack_op_t),
-                         fi_mr_desc(libfabric_state->mrs[ep.domain_index]), dest_addr,
-                         &send_elem->ofi_context);
-    } while (try_again(transport, &status, &num_retries,
-                       NVSHMEMT_LIBFABRIC_TRY_AGAIN_CALL_SITE_GDRCOPY_AMO_ACK, ep.qp_index,
-                       progress_type::CompletionsOnly));
-
-    NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
-                                    "Unable to send atomic ack.\n");
+    status = fi_send(ep.endpoint, (void *)ack_op, sizeof(nvshmemt_libfabric_gdr_amo_ack_op_t),
+                     fi_mr_desc(libfabric_state->mrs[ep.domain_index]), dest_addr,
+                     &send_elem->ofi_context);
+    if (status == -FI_EAGAIN) {
+        libfabric_state->op_queue[ep.domain_index]->putToSend(send_elem);
+        return -FI_EAGAIN;
+    }
+    if (status) {
+        NVSHMEMI_ERROR_PRINT("Unable to send atomic ack: %d (%s).\n", status,
+                             fi_strerror(-status));
+        libfabric_state->op_queue[ep.domain_index]->putToSend(send_elem);
+        return NVSHMEMX_ERROR_INTERNAL;
+    }
     ep.submitted_ops++;
-
-out:
-    return status;
+    return 0;
 }
 
 template <typename T>
@@ -701,11 +706,16 @@ out:
 static int nvshmemt_libfabric_gdr_complete_amos(nvshmem_transport_t transport) {
     nvshmemt_libfabric_state_t *libfabric_state = get_libfabric_state(transport);
     signal_delivery_done_entry done{};
-    uint64_t num_retries = 0;
     int send_elems_index = 0;
     int status = 0;
 
-    if (!libfabric_state->signal_done_queue.pop(done)) {
+    bool resumed = false;
+
+    if (libfabric_state->has_stalled_amo_done) {
+        done = libfabric_state->stalled_amo_done;
+        libfabric_state->has_stalled_amo_done = false;
+        resumed = true;
+    } else if (!libfabric_state->signal_done_queue.pop(done)) {
         return 0;
     }
 
@@ -713,12 +723,13 @@ static int nvshmemt_libfabric_gdr_complete_amos(nvshmem_transport_t transport) {
     host_ep_submit_guard host_guard(libfabric_state, ep);
 
     /* Post recv before posting TX operations to avoid deadlocks */
-    status =
-        fi_recv(ep.endpoint, (void *)done.op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
-                fi_mr_desc(libfabric_state->mrs[ep.domain_index]), FI_ADDR_UNSPEC,
-                &done.op->ofi_context);
-    NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
-                                    "Unable to re-post recv.\n");
+    if (!resumed) {
+        status = fi_recv(ep.endpoint, (void *)done.op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
+                         fi_mr_desc(libfabric_state->mrs[ep.domain_index]), FI_ADDR_UNSPEC,
+                         &done.op->ofi_context);
+        NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+                                        "Unable to re-post recv.\n");
+    }
 
     if (done.is_fetch_amo) {
         nvshmemt_libfabric_gdr_op_ctx_t *resp_op = done.send_elems[send_elems_index];
@@ -728,14 +739,16 @@ static int nvshmemt_libfabric_gdr_complete_amos(nvshmem_transport_t transport) {
         resp_op->ret_amo.ret_addr = done.ret_addr;
         resp_op->type = NVSHMEMT_LIBFABRIC_ACK;
 
-        do {
-            status = fi_send(ep.endpoint, (void *)resp_op,
-                             NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
-                             fi_mr_desc(libfabric_state->mrs[ep.domain_index]),
-                             done.src_addr, &resp_op->ofi_context);
-        } while (try_again(transport, &status, &num_retries,
-                           NVSHMEMT_LIBFABRIC_TRY_AGAIN_CALL_SITE_PERFORM_GDRCOPY_AMO_SEND,
-                           ep.qp_index, progress_type::CompletionsOnly));
+        status = fi_send(ep.endpoint, (void *)resp_op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
+                         fi_mr_desc(libfabric_state->mrs[ep.domain_index]), done.src_addr,
+                         &resp_op->ofi_context);
+        if (status == -FI_EAGAIN) {
+            /* Receive buffer is already reposted; keep the entry and resume the
+             * response on the next progress pass instead of spinning here. */
+            libfabric_state->stalled_amo_done = done;
+            libfabric_state->has_stalled_amo_done = true;
+            return 0;
+        }
         NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
                                         "Unable to respond to atomic request.\n");
         ep.submitted_ops++;
@@ -788,6 +801,7 @@ static inline void nvshmemt_libfabric_wake_signal_delivery_thread(
 static inline int nvshmemt_libfabric_enqueue_signal_work(nvshmem_transport_t transport,
                                                          const signal_delivery_work_entry &work) {
     nvshmemt_libfabric_state_t *libfabric_state = (nvshmemt_libfabric_state_t *)transport->state;
+    uint64_t num_retries = 0;
     int status;
 
     while (libfabric_state->signal_work_queue_lock.test_and_set(std::memory_order_acquire))
@@ -798,6 +812,19 @@ static inline int nvshmemt_libfabric_enqueue_signal_work(nvshmem_transport_t tra
         if (status) {
             NVSHMEMI_WARN_PRINT("Failed call to nvshmemt_libfabric_gdr_complete_amos: %d", status);
             return NVSHMEMX_ERROR_INTERNAL;
+        }
+        if (libfabric_state->has_stalled_amo_done) {
+            /* The done queue cannot drain until the parked fetch-AMO response
+             * is sent. Reap TX completions with the usual retry bound so this
+             * backpressure loop does not spin without progress. */
+            const int qp =
+                libfabric_state->eps[libfabric_state->stalled_amo_done.ep_index]->qp_index;
+            status = -FI_EAGAIN;
+            if (!try_again(transport, &status, &num_retries,
+                           NVSHMEMT_LIBFABRIC_TRY_AGAIN_CALL_SITE_PERFORM_GDRCOPY_AMO_SEND, qp,
+                           progress_type::CompletionsOnly)) {
+                return NVSHMEMX_ERROR_INTERNAL;
+            }
         }
         nvshmemt_libfabric_wake_signal_delivery_thread(libfabric_state);
         while (libfabric_state->signal_work_queue_lock.test_and_set(std::memory_order_acquire))
@@ -843,9 +870,20 @@ int nvshmemt_libfabric_ack_aggregator_t::flush_peer(int pe, nvshmem_transport_t 
     auto &pending = pending_per_peer[pe];
     if (pending.total_pending() == 0) return 0;
 
-    status =
-        gdrcopy_amo_ack(transport, ep, dest_addr, pending.range_end, pending.range_count,
-                        pending.ack_op_count());
+    status = try_gdrcopy_amo_ack(transport, ep, dest_addr, pending.range_end,
+                                 pending.range_count, pending.ack_op_count());
+    if (status == -FI_EAGAIN) {
+        /* No TX resources: hand the ack to the deferred work queue, which the
+         * next progress pass retries, instead of spinning here. Ack ranges are
+         * applied as counts, so a later ack overtaking this one is harmless. */
+        nvshmemt_libfabric_state_t *state = (nvshmemt_libfabric_state_t *)transport->state;
+        deferred_ack_entry ack{};
+        ack.ep = &ep;
+        ack.src_addr = dest_addr;
+        ack.ack_payload = {pending.range_end, pending.range_count, pending.ack_op_count()};
+        state->deferred_work_queue.push(ack);
+        status = 0;
+    }
     NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out, "Unable to send coalesced ack.\n");
 
     /* Clear pending state */
@@ -1304,10 +1342,16 @@ static int nvshmemt_libfabric_drain_deferred_work(nvshmem_transport_t transport)
         } else if (auto *ack = std::get_if<deferred_ack_entry>(&item)) {
             /* gdrcopy_amo_ack requires host_ep_progress_lock held for host EPs. */
             host_ep_submit_guard host_guard(libfabric_state, *ack->ep);
-            status = gdrcopy_amo_ack(transport, *ack->ep, ack->src_addr,
-                                     ack->ack_payload.ack_seq_num,
-                                     ack->ack_payload.ack_count,
-                                     ack->ack_payload.ack_num_ops);
+            status = try_gdrcopy_amo_ack(transport, *ack->ep, ack->src_addr,
+                                         ack->ack_payload.ack_seq_num,
+                                         ack->ack_payload.ack_count,
+                                         ack->ack_payload.ack_num_ops);
+            if (status == -FI_EAGAIN) {
+                /* Still no TX resources: requeue and let the caller's progress
+                 * loop repost receives and reap completions before retrying. */
+                libfabric_state->deferred_work_queue.push(item);
+                return 0;
+            }
         }
         if (unlikely(status)) return status;
     }
@@ -1420,7 +1464,6 @@ static int nvshmemt_libfabric_gdr_process_amos(nvshmem_transport_t transport, in
     nvshmemt_libfabric_state_t *libfabric_state = get_libfabric_state(transport);
     nvshmemt_libfabric_gdr_op_ctx_t *op;
     nvshmemt_libfabric_gdr_op_ctx_t *send_elems[2] = {NULL, NULL};
-    size_t num_retries = 0;
     int domain_start_idx;
     int domain_end_idx;
     int status = 0;
@@ -1441,15 +1484,17 @@ static int nvshmemt_libfabric_gdr_process_amos(nvshmem_transport_t transport, in
     for (int i = domain_start_idx; i < domain_end_idx; i++) {
         int ops_processed = 0;
         do {
-            do {
-                send_elems[1] = nullptr;
-                status = libfabric_state->op_queue[i]->getNextAmoOps(
-                    send_elems, &op, NVSHMEMT_LIBFABRIC_RECV_TYPE_NOT_ACK);
-            } while (
-                try_again(transport, &status, &num_retries,
-                          NVSHMEMT_LIBFABRIC_TRY_AGAIN_CALL_SITE_GDR_PROCESS_AMOS_GET_NEXT_NOT_ACK,
-                          qp_index, progress_type::CompletionsOnly));
-            num_retries = 0;
+            send_elems[1] = nullptr;
+            status = libfabric_state->op_queue[i]->getNextAmoOps(
+                send_elems, &op, NVSHMEMT_LIBFABRIC_RECV_TYPE_NOT_ACK);
+            if (status == -EAGAIN) {
+                /* No send buffers for the response/ack: leave the request
+                 * queued for the next progress pass rather than spinning on
+                 * completions with its receive buffer unposted. */
+                status = 0;
+                op = NULL;
+                break;
+            }
             NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
                                   "getNextAmoOps failed.\n");
 
@@ -2631,6 +2676,7 @@ static void nvshmemt_libfabric_cleanup_signal_ordering_state(nvshmemt_libfabric_
     state->proxy_signal_state.proxy_put_signal_comp_map.clear();
     state->proxy_signal_state.next_expected_seq.clear();
     state->deferred_work_queue.clear();
+    state->has_stalled_amo_done = false;
 }
 
 static int nvshmemt_libfabric_connect_endpoints(nvshmem_transport_t t, int *selected_dev_ids,
