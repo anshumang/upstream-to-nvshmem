@@ -573,9 +573,6 @@ class threadSafeOpQueue {
     int getNextAmoOps(nvshmemt_libfabric_gdr_op_ctx_t *send_elems[2],
                       nvshmemt_libfabric_gdr_op_ctx_t **recv_elem,
                       nvshmemt_libfabric_recv_type_t recv_type) {
-        int status = 0;
-        int num_sends = 0;
-
         if (recv_type == NVSHMEMT_LIBFABRIC_RECV_TYPE_NOT_ACK) {
             const std::lock_guard<conditional_mutex> lg{amo_recv_mutex};
             if (amo_recv.empty()) {
@@ -583,22 +580,12 @@ class threadSafeOpQueue {
                 return 0;
             }
             *recv_elem = amo_recv.front();
-            nvshmemi_amo_t amo_op = static_cast<nvshmemi_amo_t>(
-                static_cast<int>((*recv_elem)->send_amo.op) & ~NVSHMEMI_AMO_FLOAT_BIT);
-            if (amo_op > NVSHMEMI_AMO_END_OF_NONFETCH) {
-                num_sends = 2;
-            } else {
-                num_sends = 1;
-            }
-            status = getNextSends(send_elems, num_sends);
-            if (status == -EAGAIN) {
-                *recv_elem = NULL;
-                return -EAGAIN;
-            }
-            assert(recv_elem != NULL);
-            for (int i = 0; i < num_sends; i++) {
-                assert(send_elems[i] != NULL);
-            }
+            /* No send buffers are reserved here. Reserving them before the
+             * request's receive buffer can be reposted makes rx reposting wait
+             * on TX resources; a fetch-AMO response takes its buffer when it is
+             * sent instead (see gdr_complete_amos). */
+            send_elems[0] = NULL;
+            send_elems[1] = NULL;
             amo_recv.pop_front();
             return 0;
         } else if (recv_type == NVSHMEMT_LIBFABRIC_RECV_TYPE_ACK) {

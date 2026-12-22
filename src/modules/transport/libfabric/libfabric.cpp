@@ -734,6 +734,20 @@ static int nvshmemt_libfabric_gdr_complete_amos(nvshmem_transport_t transport) {
     if (done.is_fetch_amo) {
         nvshmemt_libfabric_gdr_op_ctx_t *resp_op = done.send_elems[send_elems_index];
 
+        if (resp_op == NULL) {
+            status = libfabric_state->op_queue[ep.domain_index]->getNextSends(&resp_op, 1);
+            if (status == -EAGAIN) {
+                /* No send buffer yet; the receive buffer is already reposted.
+                 * Park and resume on the next progress pass. */
+                libfabric_state->stalled_amo_done = done;
+                libfabric_state->has_stalled_amo_done = true;
+                return 0;
+            }
+            NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+                                            "Unable to get a send buffer for an atomic response.\n");
+            done.send_elems[send_elems_index] = resp_op;
+        }
+
         resp_op->ret_amo.elem.data = done.old_value;
         resp_op->ret_amo.elem.flag = done.ret_flags;
         resp_op->ret_amo.ret_addr = done.ret_addr;
