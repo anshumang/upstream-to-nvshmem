@@ -165,6 +165,21 @@ NVSHMEMI_ENV_DEF(LIBFABRIC_PROXY_REQUEST_BATCH_MAX, int, 32, NVSHMEMI_ENV_CAT_TR
                  "in a single iteration of the progress loop.")
 NVSHMEMI_ENV_DEF(LIBFABRIC_DISABLE_BATCH_RMA, bool, false, NVSHMEMI_ENV_CAT_TRANSPORT,
                  "Disable support for batched RMA with FI_MORE.")
+
+NVSHMEMI_ENV_DEF(LIBFABRIC_ACK_HWM_PEERS, int, 0, NVSHMEMI_ENV_CAT_TRANSPORT,
+                 "Number of peers the libfabric transport assumes may send signal/AMO "
+                 "operations to one PE at the same time. The per-peer ack window (operations "
+                 "a PE keeps outstanding towards one peer) is (tx_size - 256) / this value. "
+                 "0 (default) uses the number of PEs, which bounds the acks a receiver must "
+                 "send even if every PE targets it, but leaves a very small window at large "
+                 "PE counts (2 with a 2048-entry transmit queue and 800 PEs). Set it to the "
+                 "largest number of PEs that target one PE concurrently to enlarge the "
+                 "window for sparse communication patterns. Keep window x concurrent senders "
+                 "into one PE below the receiver's receive queue depth, and lower for fused "
+                 "put-with-signal, which uses more receiver resources per message; beyond "
+                 "that senders can stall until the retry limit is reached. "
+                 "Values above the number of PEs are clamped to it; negative values are "
+                 "rejected.")
 NVSHMEMI_ENV_DEF(LIBFABRIC_SIGNAL_WAIT_SPIN_COUNT, int, 1024, NVSHMEMI_ENV_CAT_TRANSPORT,
                  "Number of polling iterations for pending signal-delivery work in the "
                  "libfabric transport before sleeping. Increasing this can reduce latency for "
