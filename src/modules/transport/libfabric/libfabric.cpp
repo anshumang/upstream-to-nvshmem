@@ -529,6 +529,59 @@ out:
     return status;
 }
 
+static nvshmemt_libfabric_gdr_op_ctx_t *rx_copy_get(nvshmemt_libfabric_state_t *state) {
+    constexpr size_t chunk_elems = 256;
+    const std::lock_guard<std::mutex> lg{state->rx_copy_lock};
+
+    if (state->rx_copy_free.empty()) {
+        std::unique_ptr<nvshmemt_libfabric_gdr_op_ctx_t[]> chunk(
+            new (std::nothrow) nvshmemt_libfabric_gdr_op_ctx_t[chunk_elems]);
+        if (!chunk) return NULL;
+        for (size_t i = 0; i < chunk_elems; i++) state->rx_copy_free.push_back(&chunk[i]);
+        state->rx_copy_chunks.push_back(std::move(chunk));
+    }
+
+    nvshmemt_libfabric_gdr_op_ctx_t *copy = state->rx_copy_free.back();
+    state->rx_copy_free.pop_back();
+    return copy;
+}
+
+static void rx_copy_put(nvshmemt_libfabric_state_t *state, nvshmemt_libfabric_gdr_op_ctx_t *copy) {
+    const std::lock_guard<std::mutex> lg{state->rx_copy_lock};
+    state->rx_copy_free.push_back(copy);
+}
+
+/*
+ * Copy a received signal/AMO message out of its receive buffer and repost the
+ * buffer right away. The copy is what gets ordered, applied and acknowledged;
+ * gdr_complete_amos returns it to the pool. Without this, the receive buffer is
+ * held until the signal is applied, which only happens on a full progress pass
+ * (and, for put-signal, only after all of the preceding puts have landed). A
+ * peer whose receive buffers are all held makes every sender to it RNR.
+ */
+static int rx_detach(nvshmemt_libfabric_state_t *state, nvshmemt_libfabric_endpoint_t &ep,
+                     nvshmemt_libfabric_gdr_op_ctx_t *rx, nvshmemt_libfabric_gdr_op_ctx_t **copy) {
+    nvshmemt_libfabric_gdr_op_ctx_t *c = rx_copy_get(state);
+    int status;
+
+    if (c == NULL) {
+        NVSHMEMI_ERROR_PRINT("Unable to allocate a copy of a received message.\n");
+        return NVSHMEMX_ERROR_INTERNAL;
+    }
+    memcpy(c, rx, sizeof(*c));
+
+    status = fi_recv(ep.endpoint, (void *)rx, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
+                     fi_mr_desc(state->mrs[ep.domain_index]), FI_ADDR_UNSPEC, &rx->ofi_context);
+    if (status) {
+        rx_copy_put(state, c);
+        NVSHMEMI_ERROR_PRINT("Unable to re-post recv: %d.\n", status);
+        return NVSHMEMX_ERROR_INTERNAL;
+    }
+
+    *copy = c;
+    return 0;
+}
+
 template <typename T>
 int perform_gdrcopy_amo(nvshmem_transport_t transport, nvshmemt_libfabric_gdr_op_ctx_t *op,
                         nvshmemt_libfabric_gdr_op_ctx_t **send_elems, uint32_t sequence_count,
@@ -657,12 +710,9 @@ static int nvshmemt_libfabric_gdr_complete_amos(nvshmem_transport_t transport) {
     nvshmemt_libfabric_endpoint_t &ep = *(libfabric_state->eps[done.ep_index]);
     host_ep_submit_guard host_guard(libfabric_state, ep);
 
-    /* Post recv before posting TX operations to avoid deadlocks */
-    status = fi_recv(ep.endpoint, (void *)done.op, NVSHMEM_STAGED_AMO_WIREDATA_SIZE,
-                     fi_mr_desc(libfabric_state->mrs[ep.domain_index]), FI_ADDR_UNSPEC,
-                     &done.op->ofi_context);
-    NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
-                                    "Unable to re-post recv.\n");
+    /* done.op is a host copy made by rx_detach; its receive buffer was reposted
+     * when the completion was reaped. */
+    rx_copy_put(libfabric_state, done.op);
 
     if (done.is_fetch_amo) {
         nvshmemt_libfabric_gdr_op_ctx_t *resp_op = done.send_elems[send_elems_index];
@@ -1060,7 +1110,10 @@ static int nvshmemt_libfabric_gdr_process_completion(nvshmem_transport_t transpo
             NVSHMEMT_LIBFABRIC_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
                                             "Unable to re-post recv.\n");
         } else {
-            state->op_queue[domain_idx]->putToRecv(op, NVSHMEMT_LIBFABRIC_RECV_TYPE_NOT_ACK);
+            nvshmemt_libfabric_gdr_op_ctx_t *copy;
+            status = rx_detach(state, ep, op, &copy);
+            if (status) goto out;
+            state->op_queue[domain_idx]->putToRecv(copy, NVSHMEMT_LIBFABRIC_RECV_TYPE_NOT_ACK);
         }
     } else {
         NVSHMEMI_ERROR_JMP(status, NVSHMEMX_ERROR_INVALID_VALUE, out,
@@ -1524,9 +1577,14 @@ static int nvshmemt_libfabric_put_signal_completion(nvshmem_transport_t transpor
         }
 
         case completion_kind::PutSignalSignal: {
+            nvshmemt_libfabric_gdr_op_ctx_t *rx_copy;
+            status = rx_detach(
+                libfabric_state, ep,
+                container_of(entry.op_context, nvshmemt_libfabric_gdr_op_ctx_t, ofi_context),
+                &rx_copy);
+            if (status) goto out;
             nvshmemt_libfabric_gdr_signal_op *sig_op =
-                reinterpret_cast<nvshmemt_libfabric_gdr_signal_op *>(
-                    container_of(entry.op_context, nvshmemt_libfabric_gdr_op_ctx_t, ofi_context));
+                reinterpret_cast<nvshmemt_libfabric_gdr_signal_op *>(rx_copy);
             map_seq = sig_op->sequence_count;
             int progress_count = static_cast<int>(sig_op->num_writes);
             nvshmemt_libfabric_ack_payload_t piggyback_ack = sig_op->ack;
@@ -3484,6 +3542,8 @@ out:
             }
         }
         state->recv_buf.clear();
+        state->rx_copy_free.clear();
+        state->rx_copy_chunks.clear();
         state->eps.clear();
         state->op_queue.clear();
     }
