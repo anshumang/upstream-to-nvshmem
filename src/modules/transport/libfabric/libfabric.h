@@ -796,6 +796,14 @@ struct nvshmemt_libfabric_state_t {
     std::vector<std::vector<nvshmemt_libfabric_gdr_op_ctx_t>> recv_buf;
     std::vector<struct fid_mr *> mrs;
 
+    /* Host-memory copies of received signal/AMO messages. A received message is
+     * copied here when its completion is reaped so the receive buffer can be
+     * reposted immediately, instead of staying out of circulation until the
+     * signal has been ordered and applied. */
+    std::mutex rx_copy_lock;
+    std::vector<nvshmemt_libfabric_gdr_op_ctx_t *> rx_copy_free;
+    std::vector<std::unique_ptr<nvshmemt_libfabric_gdr_op_ctx_t[]>> rx_copy_chunks;
+
     /* Signal ordering state */
     nvshmemt_libfabric_signal_state_t host_signal_state;
     nvshmemt_libfabric_signal_state_t proxy_signal_state;
