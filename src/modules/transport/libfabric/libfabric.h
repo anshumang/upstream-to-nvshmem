@@ -850,8 +850,6 @@ struct nvshmemt_libfabric_state_t {
 
     /* Signal delivery thread. */
     int signal_wait_spin_count = 0;
-    /* Retry time budget in ns for -FI_EAGAIN; 0 means use the retry count. */
-    uint64_t retry_timeout_ns = 0;
     pthread_t signal_delivery_thread{};
     std::atomic<int> signal_delivery_stop{0};
     std::atomic<int> signal_delivery_status{0};
@@ -886,6 +884,9 @@ struct nvshmemt_libfabric_state_t {
         batch_rma_regions;
     size_t region_host_batch_max_ops = 0;
     bool disable_implicit_batch_rma = false;
+    /* Retry time budget in ns for -FI_EAGAIN; 0 means use the retry count.
+     * Kept at the end so it does not shift the layout of hot fields. */
+    uint64_t retry_timeout_ns = 0;
 };
 
 typedef struct {
